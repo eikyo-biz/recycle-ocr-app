@@ -2,8 +2,14 @@
 // PC：読み取り結果を取り込む → 1枚ずつ確認・編集 → 「全データ保存」で台帳 Excel に反映。
 // 台帳のあるフォルダを一度選ぶと、ブラウザがそのフォルダの台帳を直接読み書きする（Chrome / Edge）。
 // 取り込んだ伝票・写真・製造業者一覧・バックアップは同じフォルダの recycle_data に置く。
+// 読み取る写真は台帳フォルダの receipt に置き、「receipt の写真を送る」で読み取りに送る。
+// 取り込みが終わった写真は recycle_data\output に保存し、receipt の元の写真は消す。
 
 const DATA_DIR = "recycle_data";
+const RECEIPT_DIR = "receipt";          // 読み取る写真の置き場（台帳フォルダ直下）
+const OUT_DIR = "output";               // 処理が終わった写真（recycle_data 内。旧 images）
+const RECEIPT_JOBS = "receipt_jobs.json";   // 送信した job と receipt の元の写真の対応（取り込み後に元を消すため）
+const IMG_EXT = /\.(jpe?g|png)$/i;
 let folder = null;          // 台帳フォルダ（FsFolder。検査時は差し替える）
 let list = [], makers = [], pos = 0, rot = 0, timer = null;
 const NEW = "__new";
@@ -25,7 +31,15 @@ class FsFolder {
     this.ledgerName = names.find((n) => n.includes("台帳")) || names[0];
     if (!this.ledgerName) throw new Error("このフォルダに台帳の Excel がありません");
     this.data = await this.dir.getDirectoryHandle(DATA_DIR, { create: true });
+    this.receipt = await this.dir.getDirectoryHandle(RECEIPT_DIR, { create: true });
   }
+  async receiptFiles() {
+    const out = [];
+    for await (const [n, h] of this.receipt.entries()) if (h.kind === "file" && IMG_EXT.test(n)) out.push(n);
+    return out.sort();
+  }
+  async receiptFile(name) { return (await this.receipt.getFileHandle(name)).getFile(); }
+  async removeReceipt(name) { try { await this.receipt.removeEntry(name); return true; } catch { return false; } }
   async readLedger() { return (await (await this.dir.getFileHandle(this.ledgerName)).getFile()).arrayBuffer(); }
   async writeLedger(bytes) {
     const w = await (await this.dir.getFileHandle(this.ledgerName)).createWritable();
@@ -121,14 +135,14 @@ async function showCard() {
   $("work").style.display = empty ? "none" : "";
   $("empty").style.display = empty ? "" : "none";
   if (!folder) { $("empty").innerHTML = "最初に「台帳フォルダを選ぶ」で、台帳の Excel があるフォルダを選んでください。"; return; }
-  if (!list.length) { $("empty").innerHTML = "確認する伝票はありません。<br>スマホから送信した後、「読み取り結果を取り込む」を押してください。"; return; }
+  if (!list.length) { $("empty").innerHTML = "確認する伝票はありません。<br>写真を台帳フォルダの receipt に置いて「receipt の写真を送る」を押すか、スマホから送信した後、<br>数分待って「読み取り結果を取り込む」を押してください。"; return; }
   pos = Math.min(pos, list.length - 1);
   const it = list[pos], f = it.fields, pick = it.action === "pickup";
   $("pos").textContent = `${pos + 1} / ${list.length}`;
   $("kind").innerHTML = `<span class="kindTag ${it.kind === "green" ? "g" : "p"}">${it.kind === "green" ? "緑" : "紫"}</span>`
     + (it.excluded ? ' <span class="tag n">除外</span>' : "");
   $("title").textContent = pick ? `引取日を入力（${it.sheet} ${it.row}行）` : "新規行を追加";
-  const img = await folder.read("images/" + it.file);
+  const img = await folder.read(OUT_DIR + "/" + it.file);
   if ($("pic").dataset.url) URL.revokeObjectURL($("pic").dataset.url);
   $("pic").dataset.url = img ? URL.createObjectURL(img) : "";
   $("pic").src = $("pic").dataset.url; $("pic").style.transform = `rotate(${rot}deg)`;
@@ -202,11 +216,17 @@ async function importAll() {
       for (const t of imgs) {
         busy(`${count + fresh.length + 1} / ${total}枚を取り込み中`, (count + fresh.length) / total);
         const base = t.path.slice(3), name = `${jobId}_${base}`;
-        await folder.write("images/" + name, unb64((await gh(`/git/blobs/${t.sha}`)).content));
+        await folder.write(OUT_DIR + "/" + name, unb64((await gh(`/git/blobs/${t.sha}`)).content));
         fresh.push(buildItem(name, by[base] || { error: true }, rows, makers));
       }
       list.push(...fresh); await saveItems();
       await gh(`/git/refs/heads/${b.name}`, { method: "DELETE" });
+      // receipt から送った写真なら、取り込み済み（output に保存済み）になったので receipt の元の写真を消す
+      const rj = await readJson(RECEIPT_JOBS, {});
+      if (rj[jobId]) {
+        for (const n of rj[jobId]) if (!(await folder.removeReceipt(n))) errors.push(`receipt の ${n} を消せませんでした（手で消してください）。`);
+        delete rj[jobId]; await writeJson(RECEIPT_JOBS, rj);
+      }
       count += fresh.length; errors.push(...(result.errors || []));
     }
     if (total) busy(`${total} / ${total}枚を取り込みました`, 1);
@@ -215,6 +235,36 @@ async function importAll() {
   } catch (e) { bar(e.message, "e"); }
   busyEnd();
   $("import").disabled = false;
+}
+
+// receipt に置いた写真を読み取りに送る（送信タブと同じ圧縮・送信。向きは写真のまま）。
+// 元の写真は、取り込みが終わるまで receipt に残す（取り込み時に消す）。
+async function sendReceipt() {
+  if (!folder) return bar("先に台帳フォルダを選んでください。", "e");
+  if (!cfg().token) return bar("先に「設定」でトークンを登録してください。", "e");
+  const rj = await readJson(RECEIPT_JOBS, {});
+  const sent = new Set(Object.values(rj).flat());
+  const names = (await folder.receiptFiles()).filter((n) => !sent.has(n));
+  if (!names.length) return bar(sent.size ? "receipt の写真は送信済みです。数分待って「読み取り結果を取り込む」を押してください。" : "receipt に写真がありません。", "e");
+  if (!confirm(`receipt の写真 ${names.length}枚を読み取りに送ります。よろしいですか？`)) return;
+  $("sendReceipt").disabled = true; bar("");
+  busy("写真を読み込んでいます…");
+  try {
+    const list2 = [];
+    for (const n of names) {
+      const f = await folder.receiptFile(n);
+      const img = await new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = URL.createObjectURL(f); });
+      if (img) list2.push({ img, rot: 0, name: n });
+    }
+    if (!list2.length) throw new Error("receipt の写真を読み込めませんでした。");
+    const { jobId, kb, count } = await createJob(list2);
+    rj[jobId] = list2.map((p) => p.name); await writeJson(RECEIPT_JOBS, rj);
+    remote();
+    bar(`receipt の写真 ${count}枚を送信しました（圧縮後 ${kb}KB）。数分で読み取りが終わります。終わったら「読み取り結果を取り込む」を押してください。`
+      + (list2.length < names.length ? ` 読み込めない写真が ${names.length - list2.length}枚ありました（receipt に残しています）。` : ""), "k");
+  } catch (e) { bar(`送信できませんでした（${e.message}）。`, "e"); }
+  busyEnd();
+  $("sendReceipt").disabled = false;
 }
 
 async function saveAll() {
@@ -278,6 +328,7 @@ function initPc() {
   $("rot").onclick = () => { rot = (rot + 90) % 360; $("pic").style.transform = `rotate(${rot}deg)`; };
   $("zoom").onclick = $("pic").onclick = () => $("pic").classList.toggle("z");
   $("import").onclick = importAll;
+  $("sendReceipt").onclick = sendReceipt;
   $("saveAll").onclick = saveAll;
   $("openFolder").onclick = () => openFolder(true);
   setInterval(() => { if (!document.hidden && folder && $("tabPc").classList.contains("on")) { remote(); refreshExcel(); } }, 30000);

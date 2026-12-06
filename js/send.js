@@ -45,6 +45,28 @@ function addFiles(files) {
   });
 }
 
+// 写真（{img, rot}）の配列を圧縮して job/<ID> ブランチに送る。送った jobId と圧縮後の KB を返す（PC の receipt 送信でも使う）
+async function createJob(list) {
+  const data = list.map((p) => { const cv = document.createElement("canvas"); drawPhoto(cv, p, MAX_EDGE); return cv.toDataURL("image/jpeg", QUALITY).split(",")[1]; });
+  const kb = Math.round(data.reduce((a, d) => a + d.length * 0.75, 0) / 1024);
+  const now = new Date(), p2 = (n) => String(n).padStart(2, "0");
+  const jobId = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}-`
+    + Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+  const main = await gh("/git/ref/heads/main");
+  const base = await gh(`/git/commits/${main.object.sha}`);
+  const tree = [];
+  for (let i = 0; i < data.length; i++) {
+    busy(`送信中 ${i + 1} / ${data.length}枚（圧縮後 ${kb}KB）`);
+    const b = await gh("/git/blobs", { method: "POST", body: { content: data[i], encoding: "base64" } });
+    tree.push({ path: `in/${p2(i + 1)}.jpg`, mode: "100644", type: "blob", sha: b.sha });
+  }
+  busy("送信を仕上げています…");
+  const t = await gh("/git/trees", { method: "POST", body: { base_tree: base.tree.sha, tree } });
+  const c = await gh("/git/commits", { method: "POST", body: { message: `job ${jobId}`, tree: t.sha, parents: [main.object.sha] } });
+  await gh("/git/refs", { method: "POST", body: { ref: `refs/heads/job/${jobId}`, sha: c.sha } });
+  return { jobId, kb, count: data.length };
+}
+
 async function sendPhotos() {
   if (!photos.length) return sendNote("先に撮影または選択をしてください。", "err");
   if (!cfg().token) { sendNote("先に「設定」でトークンを登録してください。", "err"); return $("openCfg").click(); }
@@ -52,23 +74,8 @@ async function sendPhotos() {
   busy("画像を圧縮しています…");
   await new Promise((r) => setTimeout(r, 50));   // 圧縮で画面が固まる前にダイアログを描かせる
   try {
-    const data = photos.map((p) => { const cv = document.createElement("canvas"); drawPhoto(cv, p, MAX_EDGE); return cv.toDataURL("image/jpeg", QUALITY).split(",")[1]; });
-    const kb = Math.round(data.reduce((a, d) => a + d.length * 0.75, 0) / 1024);
-    const now = new Date(), p2 = (n) => String(n).padStart(2, "0");
-    const jobId = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}-`
-      + Math.random().toString(36).slice(2, 6).padEnd(4, "0");
-    const main = await gh("/git/ref/heads/main");
-    const base = await gh(`/git/commits/${main.object.sha}`);
-    const tree = [];
-    for (let i = 0; i < data.length; i++) {
-      busy(`送信中 ${i + 1} / ${data.length}枚（圧縮後 ${kb}KB）`);
-      const b = await gh("/git/blobs", { method: "POST", body: { content: data[i], encoding: "base64" } });
-      tree.push({ path: `in/${p2(i + 1)}.jpg`, mode: "100644", type: "blob", sha: b.sha });
-    }
-    busy("送信を仕上げています…");
-    const t = await gh("/git/trees", { method: "POST", body: { base_tree: base.tree.sha, tree } });
-    const c = await gh("/git/commits", { method: "POST", body: { message: `job ${jobId}`, tree: t.sha, parents: [main.object.sha] } });
-    await gh("/git/refs", { method: "POST", body: { ref: `refs/heads/job/${jobId}`, sha: c.sha } });
+    const { kb, count } = await createJob(photos);
+    const data = { length: count };
     photos = []; renderPhotos();
     sendNote(`${data.length}枚を送信しました（圧縮後 ${kb}KB）。数分で読み取りが終わります。PCで取り込んでください。`, "ok");
   } catch (e) {
