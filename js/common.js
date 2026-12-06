@@ -11,7 +11,12 @@ const store = {
   get(k) { try { const v = localStorage.getItem(k); if (v !== null) return v; } catch { storageOk = false; } return mem[k] || ""; },
   set(k, v) { mem[k] = v; try { localStorage.setItem(k, v); } catch { storageOk = false; } },
 };
-const cfg = () => ({ repo: store.get("repo") || DEFAULT_REPO, token: store.get("token") });
+// 同じサイト（eikyo-biz.github.io）の作業日報・データ編集と混ざらないよう recycle_ を付けて保存する。
+// 以前の名前（repo・token）で保存した設定は、処理用リポジトリが recycle-ocr のときだけ一度引き継ぐ
+if (!store.get("recycle_token") && store.get("token") && /\/recycle-ocr$/.test(store.get("repo"))) {
+  store.set("recycle_repo", store.get("repo")); store.set("recycle_token", store.get("token"));
+}
+const cfg = () => ({ repo: store.get("recycle_repo") || DEFAULT_REPO, token: store.get("recycle_token") });
 
 async function gh(path, opt = {}) {
   const c = cfg();
@@ -51,7 +56,7 @@ function initSettings(onSaved) {
     const repo = $("repo").value.trim(), token = $("token").value.trim();
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return alert("処理用リポジトリは「ユーザー名/リポジトリ名」の形で入力してください");
     if (!token) return alert("GitHub アクセストークンを入力してください");
-    store.set("repo", repo); store.set("token", token); $("cfg").close();
+    store.set("recycle_repo", repo); store.set("recycle_token", token); $("cfg").close();
     if (!storageOk) alert("このブラウザでは設定を保存できません。画面を開いている間だけ有効です。");
     onSaved();
   };
