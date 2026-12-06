@@ -1,7 +1,7 @@
 "use strict";
 // 設定（リポジトリ・トークン）と GitHub API。設定はこの端末のブラウザにだけ保存する。
 
-const API = "https://api.github.com", DEFAULT_REPO = "markone-1/recycle-ocr";
+const API = "https://api.github.com", DEFAULT_REPO = "eikyo-biz/recycle-ocr";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
