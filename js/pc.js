@@ -4,6 +4,7 @@
 // 取り込んだ伝票・写真・製造業者一覧・バックアップは同じフォルダの recycle_data に置く。
 // 読み取る写真は台帳フォルダの receipt に置き、「receipt の写真を送る」で読み取りに送る。
 // 取り込みが終わった写真は recycle_data\output に保存し、receipt の元の写真は消す。
+// 「全データ保存」で台帳に反映した伝票・除外した伝票は、一覧と写真を消す。「表示データ削除」で一覧と写真をすべて消す。
 
 const DATA_DIR = "recycle_data";
 const RECEIPT_DIR = "receipt";          // 読み取る写真の置き場（台帳フォルダ直下）
@@ -62,6 +63,21 @@ class FsFolder {
     const w = await (await d.getFileHandle(n, { create: true })).createWritable();
     await w.write(data); await w.close();
   }
+  async remove(path) {
+    try { const [d, n] = await this.sub(path); await d.removeEntry(n); return true; } catch (e) { return e.name === "NotFoundError"; }
+  }
+  async files(dir) {   // recycle_data 内のフォルダにあるファイル名
+    const out = [];
+    try { const d = await this.data.getDirectoryHandle(dir); for await (const [n, h] of d.entries()) if (h.kind === "file") out.push(n); } catch {}
+    return out;
+  }
+}
+
+// 取り込んだ伝票の写真（recycle_data\output）を消す。消せなかった枚数を返す
+async function removePhotos(names) {
+  let ng = 0;
+  for (const n of names) if (!(await folder.remove(OUT_DIR + "/" + n))) ng++;
+  return ng;
 }
 
 const readJson = async (path, def) => { const f = await folder.read(path); return f ? JSON.parse(await f.text()) : def; };
@@ -275,6 +291,7 @@ async function saveAll() {
   if (!confirm(`${n}枚を台帳に反映します。除外した${list.length - n}枚は破棄されます。よろしいですか？`)) return;
   $("saveAll").disabled = true;
   try {
+    const list0 = list.slice();
     const original = await folder.readLedger();
     const lg = await Ledger.open(original.slice(0));
     const todo = [], remain = [];
@@ -297,11 +314,32 @@ async function saveAll() {
       const hist = await readJson("history.json", []);
       await writeJson("history.json", hist.concat(done));
     }
+    // 台帳に反映した伝票と除外した伝票は、取り込みデータ（一覧と写真）から消す。問題があって残す伝票だけ残る
+    const keep = new Set(remain.map((i) => i.file));
     list = remain; pos = 0; await saveItems();
+    const ng = await removePhotos([...new Set(todo.map(([it]) => it.file).concat(list0.filter((i) => i.excluded).map((i) => i.file)))].filter((n) => !keep.has(n)));
     showCard(); refreshExcel();
-    bar(`台帳に${done.length}枚を反映しました。` + (remain.length ? `${remain.length}枚は問題があるため残しています。内容を確認してください。` : ""), remain.length ? "e" : "k");
+    bar(`台帳に${done.length}枚を反映し、取り込みデータを消しました。` + (remain.length ? `${remain.length}枚は問題があるため残しています。内容を確認してください。` : "")
+      + (ng ? ` 写真${ng}枚を消せませんでした（recycle_data\\output から手で消してください）。` : ""), remain.length || ng ? "e" : "k");
   } catch (e) { bar(e.message, "e"); }
   $("saveAll").disabled = false;
+}
+
+// 表示データ削除：画面の伝票一覧と、取り込んだ写真（recycle_data\output）をすべて消す。台帳と GitHub の未取込分は変えない
+async function clearAll() {
+  if (!folder) return bar("先に台帳フォルダを選んでください。", "e");
+  clearTimeout(timer);
+  const photos = await folder.files(OUT_DIR);
+  if (!list.length && !photos.length) return bar("削除する表示データはありません。", "k");
+  if (!confirm(`表示中の伝票 ${list.length}枚と取り込んだ写真 ${photos.length}枚を削除します。台帳に保存していない内容は失われます。元に戻せません。よろしいですか？`)) return;
+  $("clearAll").disabled = true;
+  try {
+    list = []; pos = 0; await saveItems();
+    const ng = await removePhotos(photos);
+    showCard();
+    bar(ng ? `表示データを削除しました。写真${ng}枚を消せませんでした（recycle_data\\output から手で消してください）。` : "表示データを削除しました。", ng ? "e" : "k");
+  } catch (e) { bar(e.message, "e"); }
+  $("clearAll").disabled = false;
 }
 
 function initPc() {
@@ -330,6 +368,7 @@ function initPc() {
   $("import").onclick = importAll;
   $("sendReceipt").onclick = sendReceipt;
   $("saveAll").onclick = saveAll;
+  $("clearAll").onclick = clearAll;
   $("openFolder").onclick = () => openFolder(true);
   setInterval(() => { if (!document.hidden && folder && $("tabPc").classList.contains("on")) { remote(); refreshExcel(); } }, 30000);
 }
